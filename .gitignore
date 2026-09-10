@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.gguf
+.DS_Store
+.ipynb_checkpoints/
+*.log
