@@ -1,22 +1,36 @@
 # quant_mammothmoda2_int8.py
-# 环境: 2 x RTX 3090 (24GB each), 系统内存 >= 64GB
-# 运行: python quant_mammothmoda2_int8.py [--smoke] [--print-modules]
+# 环境: 单卡 H800 (80GB) 或双卡 RTX 3090 (每卡 24GB)，系统内存 >= 64GB
+# 运行: python quant_mammothmoda2_int8.py --help
 
+import argparse
 import hashlib
 import json
 import os
 import shutil
 import sys
+from importlib.util import find_spec
 
 # 必须在 import torch 前设置；减少大块 Hessian 临时张量导致的显存碎片。
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
-sys.path.insert(0, "/home/wenjie.yan/research/quant/quant_model/mammothmoda/mamoda2")
+parser = argparse.ArgumentParser(description="Export MammothModa2 W8A8 with QKV SmoothQuant and GPTQ.")
+parser.add_argument("--model-id", default="/data/model_weight/MammothModa2-Preview/", help="Source BF16 checkpoint")
+parser.add_argument("--save-dir", help="Output directory, defaults to the source path with a -W8A8 suffix")
+parser.add_argument(
+    "--model-code-dir",
+    default="/home/wenjie.yan/research/quant/quant_model/mammothmoda/mamoda2",
+    help="Directory containing the mammothmoda2 package for the selected checkpoint",
+)
+parser.add_argument("--smoke", action="store_true", help="Calibrate with 32 samples")
+parser.add_argument("--print-modules", action="store_true", help="Print Linear module names and exit")
+args = parser.parse_args()
+
+sys.path.insert(0, args.model_code_dir)
 import torch
 from compressed_tensors.quantization import DynamicType
 from compressed_tensors.utils import update_offload_parameter
 from datasets import load_dataset
-from transformers import AutoProcessor
+from transformers import AutoConfig, AutoProcessor
 from qwen_vl_utils import process_vision_info
 
 from llmcompressor import oneshot
@@ -25,33 +39,41 @@ from llmcompressor.modifiers.quantization import GPTQModifier
 from llmcompressor.modifiers.quantization import calibration as quant_calibration
 from llmcompressor.modifiers.transform import SmoothQuantModifier
 
-from transformers import AutoConfig
-from mammothmoda2.model.mammothmoda2_qwen2_5_vl.configuration_mammothmoda2_qwen2_5_vl import (
-    Mammothmoda2Qwen2_5_VLConfig,
-)
 from mammothmoda2.model import Mammothmoda2Model
 
-AutoConfig.register("mammothmoda2_qwen2_5_vl", Mammothmoda2Qwen2_5_VLConfig)
+# Preview 源码需要手动注册 Qwen2.5-VL 配置。Dev 源码会注册自己的 Qwen3-VL 配置。
+if find_spec("mammothmoda2.model.mammothmoda2_qwen2_5_vl") is not None:
+    from mammothmoda2.model.mammothmoda2_qwen2_5_vl.configuration_mammothmoda2_qwen2_5_vl import (
+        Mammothmoda2Qwen2_5_VLConfig,
+    )
+
+    AutoConfig.register(Mammothmoda2Qwen2_5_VLConfig.model_type, Mammothmoda2Qwen2_5_VLConfig)
+
 # ============ 配置 ============
-MODEL_ID = "/data/model_weight/MammothModa2-Preview/"  # 或本地路径
-SAVE_DIR = "/data/model_weight/MammothModa2-Preview-W8A8"
+MODEL_ID = args.model_id
+SAVE_DIR = args.save_dir or f"{os.path.normpath(MODEL_ID)}-W8A8"
 
-SMOKE = "--smoke" in sys.argv            # 冒烟模式: 32条样本, 快速验证流程
-PRINT_MODULES = "--print-modules" in sys.argv  # 只打印模块名, 用于核对 ignore 正则
-
-NUM_CALIBRATION_SAMPLES = 32 if SMOKE else 512
+NUM_CALIBRATION_SAMPLES = 32 if args.smoke else 512
 MAX_SEQUENCE_LENGTH = 2048
 
-# ============ 1) 加载模型: 双卡分片 ============
+# ============ 1) 加载模型 ============
+num_cuda_devices = torch.cuda.device_count()
+if num_cuda_devices == 0:
+    raise RuntimeError("MammothModa2 W8A8 quantization requires a CUDA GPU")
+if num_cuda_devices == 1:
+    # 给校准前向和 GPTQ Hessian 留出当前可用显存的 20%。
+    free_bytes, _ = torch.cuda.mem_get_info(0)
+    gpu_memory = {0: free_bytes * 4 // 5}
+else:
+    gpu_memory = {0: "18GiB", 1: "18GiB"}
+max_memory = {**gpu_memory, "cpu": "60GiB"}
+print(f"[device_map] max_memory={max_memory}", flush=True)
+
 model = Mammothmoda2Model.from_pretrained(
     MODEL_ID,
     torch_dtype=torch.bfloat16,
-    device_map="auto",           # 按层均衡切到 cuda:0 / cuda:1
-    max_memory={                  # 关键: 显式加入 cpu, 否则不会触发 CPU offload
-        0: "18GiB",               # 给每张卡留几 GB 余量, 避免加载到 100% 时崩
-        1: "18GiB",
-        "cpu": "60GiB",           # 系统内存 >= 64GB 时可给 60GiB
-    },
+    device_map="auto",
+    max_memory=max_memory,
     attn_implementation="eager",     # 校准时建议 eager
     trust_remote_code=True,
 )
@@ -68,7 +90,7 @@ if hasattr(model, "hf_device_map"):
 # ============ 1.5) (可选) 打印所有 Linear 模块名 ============
 # 先运行: python quant_mammothmoda2_int8.py --print-modules
 # 根据输出修改下面的 IGNORE 列表, 确认视觉塔/DiT/对齐模块都被覆盖
-if PRINT_MODULES:
+if args.print_modules:
     for name, mod in model.named_modules():
         if isinstance(mod, torch.nn.Linear):
             print(name)
@@ -125,6 +147,7 @@ IGNORE = [
     "re:.*vae.*",          # MammothTok VAE
 ]
 
+# 后置 LayerNorm 同时供理解和生成 MLP 使用。这里只平滑 Q/K/V 的输入。
 SMOOTHQUANT_MAPPINGS = [
     # Qwen3-VL 文本 decoder：RMSNorm 输出与紧随其后的 Linear 输入配对。
     # 限定到 llm_model.model.language_model.layers，避免误匹配视觉塔、VAE 和 DiT。
@@ -133,12 +156,6 @@ SMOOTHQUANT_MAPPINGS = [
             "re:^llm_model\\.model\\.language_model\\.layers\\.\\d+\\.self_attn\\.[qkv]_proj$",
         ],
         "re:^llm_model\\.model\\.language_model\\.layers\\.\\d+\\.input_layernorm$",
-    ),
-    (
-        [
-            "re:^llm_model\\.model\\.language_model\\.layers\\.\\d+\\.mlp\\.(?:gate|up)_proj$",
-        ],
-        "re:^llm_model\\.model\\.language_model\\.layers\\.\\d+\\.post_attention_layernorm$",
     ),
 ]
 
