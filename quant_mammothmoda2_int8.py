@@ -86,10 +86,7 @@ model = Mammothmoda2Model.from_pretrained(
 )
 processor = AutoProcessor.from_pretrained(MODEL_ID, trust_remote_code=True)
 
-# Dev's processor requires the generation flag even for image understanding.
-calibration_processor_kwargs = {}
-if model.config.llm_config.model_type == "mammothmoda2_qwen3_vl":
-    calibration_processor_kwargs["images_kwargs"] = {"t2i_generate": False}
+is_dev = model.config.llm_config.model_type == "mammothmoda2_qwen3_vl"
 
 # 查看分片结果, 确认视觉塔/DiT 落在哪张卡上
 if hasattr(model, "hf_device_map"):
@@ -129,6 +126,8 @@ def preprocess_and_tokenize(example):
         messages, tokenize=False, add_generation_prompt=True
     )
     image_inputs, video_inputs = process_vision_info(messages)
+    # Transformers pops entries from the nested kwargs, so build them for each sample.
+    processor_kwargs = {"images_kwargs": {"t2i_generate": False}} if is_dev else {}
     return processor(
         text=[text],
         images=image_inputs,
@@ -136,7 +135,7 @@ def preprocess_and_tokenize(example):
         padding=False,
         max_length=MAX_SEQUENCE_LENGTH,
         truncation=True,
-        **calibration_processor_kwargs,
+        **processor_kwargs,
     )
 
 ds = ds.map(preprocess_and_tokenize, remove_columns=ds.column_names)
