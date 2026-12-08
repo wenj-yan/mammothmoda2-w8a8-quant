@@ -6,3 +6,5 @@ compressed-tensors
 datasets
 qwen-vl-utils
 modelscope
+diffusers
+tiktoken
