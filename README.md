@@ -96,6 +96,17 @@ print(f"Updated {path}")
 PY_PATCH
 ```
 
+### Download calibration data separately
+
+If the quantization host cannot reach Hugging Face, download the [first Flickr30k test shard](https://huggingface.co/datasets/lmms-lab-encoder/flickr30k/blob/main/data/test-00000-of-00009.parquet) (471 MB) on a machine with access:
+
+```bash
+hf download lmms-lab-encoder/flickr30k data/test-00000-of-00009.parquet \
+  --repo-type dataset --local-dir ./flickr30k
+```
+
+Copy the Parquet file to the quantization host and append `--calibration-parquet /path/to/test-00000-of-00009.parquet` to the quantization command, before any `2>&1 | tee` redirection. The script will take the same first 32 or 512 rows and shuffle them with seed 42.
+
 ### Verify and export
 
 First check that the native model imports and can see the GPU. The quantization requirements include the native imports `qwen_vl_utils`, `diffusers`, `tiktoken`, `einops`, and `addict`.

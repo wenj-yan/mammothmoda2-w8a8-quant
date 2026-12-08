@@ -9,6 +9,7 @@ import os
 import shutil
 import sys
 from importlib.util import find_spec
+from pathlib import Path
 
 # 必须在 import torch 前设置；减少大块 Hessian 临时张量导致的显存碎片。
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
@@ -21,9 +22,15 @@ parser.add_argument(
     default="/home/wenjie.yan/research/quant/quant_model/mammothmoda/mamoda2",
     help="Directory containing the mammothmoda2 package for the selected checkpoint",
 )
+parser.add_argument(
+    "--calibration-parquet", type=Path,
+    help="Read calibration data from the local first Flickr30k test Parquet shard",
+)
 parser.add_argument("--smoke", action="store_true", help="Calibrate with 32 samples")
 parser.add_argument("--print-modules", action="store_true", help="Print Linear module names and exit")
 args = parser.parse_args()
+if args.calibration_parquet is not None and not args.calibration_parquet.is_file():
+    parser.error(f"Calibration Parquet file not found: {args.calibration_parquet}")
 
 sys.path.insert(0, args.model_code_dir)
 import torch
@@ -79,6 +86,11 @@ model = Mammothmoda2Model.from_pretrained(
 )
 processor = AutoProcessor.from_pretrained(MODEL_ID, trust_remote_code=True)
 
+# Dev's processor requires the generation flag even for image understanding.
+calibration_processor_kwargs = {}
+if model.config.llm_config.model_type == "mammothmoda2_qwen3_vl":
+    calibration_processor_kwargs["images_kwargs"] = {"t2i_generate": False}
+
 # 查看分片结果, 确认视觉塔/DiT 落在哪张卡上
 if hasattr(model, "hf_device_map"):
     devices = {}
@@ -97,7 +109,13 @@ if args.print_modules:
     sys.exit(0)
 
 # ============ 2) 校准数据: 图文对 ============
-ds = load_dataset("lmms-lab/flickr30k", split=f"test[:{NUM_CALIBRATION_SAMPLES}]")
+calibration_split = f"test[:{NUM_CALIBRATION_SAMPLES}]"
+if args.calibration_parquet is None:
+    ds = load_dataset("lmms-lab/flickr30k", split=calibration_split)
+else:
+    ds = load_dataset("parquet", data_files={"test": str(args.calibration_parquet)}, split=calibration_split)
+    if len(ds) < NUM_CALIBRATION_SAMPLES:
+        raise ValueError(f"Calibration Parquet needs at least {NUM_CALIBRATION_SAMPLES} rows, got {len(ds)}")
 ds = ds.shuffle(seed=42)
 
 def preprocess_and_tokenize(example):
@@ -118,6 +136,7 @@ def preprocess_and_tokenize(example):
         padding=False,
         max_length=MAX_SEQUENCE_LENGTH,
         truncation=True,
+        **calibration_processor_kwargs,
     )
 
 ds = ds.map(preprocess_and_tokenize, remove_columns=ds.column_names)
